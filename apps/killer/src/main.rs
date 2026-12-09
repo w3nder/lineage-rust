@@ -1,4 +1,5 @@
 mod app;
+mod autoplay;
 mod camera;
 mod cursor;
 mod download;
