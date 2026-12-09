@@ -77,6 +77,12 @@ impl TextureBank {
     }
 
     pub fn texture(&mut self, catalog: &mut Catalog, path: &str) -> Arc<TextureData> {
+        if path.is_empty() {
+            // A null material reference (a mesh section without a material, e.g. entrance_s.entrance1). The renderer
+            // draws it white without asking the bank (killer_render::textures `texture_data`); the scene preloaders
+            // still pass it here, which is not a missing texture and must not log a checkerboard.
+            return self.checker_data.clone();
+        }
         let key = path.to_lowercase();
         if let Some(data) = self.textures.get(&key) {
             return data.clone();
