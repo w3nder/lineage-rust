@@ -698,7 +698,14 @@ impl Client {
             debug_ini: self.read_system_text("L2Debug.ini").unwrap_or_default(),
             mobskillanimgrp: mobskillanimgrp::by_npc_skill(self.table("mobskillanimgrp.dat", mobskillanimgrp::read)?),
             actions: self.table(&language.table_name("actionname"), actionname::read)?,
-            commandname: commandname::by_name(self.table(&language.table_name("commandname"), commandname::read)?),
+            // Optional: some repacked C4 clients ship it under an encryption this reader lacks (Lineage2Ver412); only macros use it.
+            commandname: match self.table(&language.table_name("commandname"), commandname::read) {
+                Ok(rows) => commandname::by_name(rows),
+                Err(error) => {
+                    log::warn!("{error}; macros will not recognise chat commands");
+                    HashMap::new()
+                }
+            },
             soulshot: crate::shots::SoulShotData::parse(&self.read_system_text("soulshot.int").unwrap_or_default()),
             obscene: self.table_as(&language.table_name("obscene"), l2_dat::obscene::read_as).unwrap_or_default(),
             musicinfo: self.table("musicinfo.dat", l2_dat::musicinfo::read).map(|rows| rows.into_iter().map(|row| (row.id, row.titles)).collect()).unwrap_or_default(),

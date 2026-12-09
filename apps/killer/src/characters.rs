@@ -1171,6 +1171,8 @@ pub struct LoadedCharacter {
     weapon_type: usize,
     master: usize,
     kinds: Vec<PartKind>,
+    /// Per part: its bone index -> the master's bone of the same name, when the orders differ.
+    bone_maps: Vec<Option<Vec<usize>>>,
     damage_bones: killer_assets::damage_act::DamageBones,
     damage_effect: Option<String>,
 }
@@ -1194,6 +1196,7 @@ impl LoadedCharacter {
         let dual_fist_hand = hand.filter(|_| is_dual_fist(weapon_type as u32));
         let kinds =
             parts.iter().filter_map(|(_, mesh)| master_mesh.as_ref().map(|master| part_kind(mesh, master, draw_scale, dual_fist_hand))).collect();
+        let bone_maps = parts.iter().map(|(_, mesh)| master_mesh.as_ref().and_then(|master| bone_map(&mesh.bones, &master.bones))).collect();
         Some(Self {
             render_defaults: None,
             effects: Vec::new(),
@@ -1206,6 +1209,7 @@ impl LoadedCharacter {
             weapon_type,
             master,
             kinds,
+            bone_maps,
             damage_bones: killer_assets::damage_act::DamageBones::default(),
             damage_effect: None,
         })
@@ -1405,6 +1409,7 @@ impl LoadedCharacter {
             PartKind::Skinned => Some(
                 (0..mesh.bones.len())
                     .map(|b| {
+                        let b = self.bone_maps.get(part).and_then(|map| map.as_ref()).map_or(b, |map| map[b]);
                         master_pose.get(b).zip(master.inverse_bind.get(b)).map_or(Mat4::IDENTITY, |(p, i)| *p * *i)
                     })
                     .collect(),
@@ -1429,6 +1434,16 @@ impl LoadedCharacter {
             }
         }
     }
+}
+
+/// Skin a part by bone name: armor, face and hair meshes of one race may list the same bones in another order
+/// (Interlude ships such meshes), and by index the head then follows a shoulder or a hand bone.
+fn bone_map(part: &[Bone], master: &[Bone]) -> Option<Vec<usize>> {
+    let same = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || matches!((a, b), (b' ', b'_') | (b'_', b' ')));
+    let map: Vec<usize> = part.iter().enumerate()
+        .map(|(index, bone)| master.iter().position(|m| same(&m.name, &bone.name)).unwrap_or(index))
+        .collect();
+    map.iter().enumerate().any(|(index, mapped)| index != *mapped).then_some(map)
 }
 
 fn part_kind(mesh: &CharacterMesh, master: &CharacterMesh, draw_scale: f32, dual_fist_hand: Option<Vec3>) -> PartKind {
