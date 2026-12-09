@@ -1453,10 +1453,27 @@ impl LoadedCharacter {
 
 /// Skin a part by bone name: armor, face and hair meshes of one race may list the same bones in another order
 /// (Interlude ships such meshes), and by index the head then follows a shoulder or a hand bone.
+///
+/// A bone that already lines up with the master's bone of the same index (same parent, same bind position) keeps
+/// its index even when the names differ: some C4 meshes carry misnamed bones, e.g. `Fighter.MFighter_m001_g` (the
+/// male human fighter's starter gloves) calls the right hand's bone 27 `Bip01_L_Finger01` where the body has
+/// `Bip01_R_Finger01`. Matching that name sent the right-hand glove vertices to the left finger and pulled a spike
+/// across the body. Only bones that really moved (Shield_/Weapon_ swaps, Interlude reorders) are matched by name.
 fn bone_map(part: &[Bone], master: &[Bone]) -> Option<Vec<usize>> {
     let same = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || matches!((a, b), (b' ', b'_') | (b'_', b' ')));
+    let lines_up = |index: usize, bone: &Bone| {
+        master.get(index).is_some_and(|m| {
+            same(&m.name, &bone.name)
+                || (m.parent == bone.parent && Vec3::from(m.position).abs_diff_eq(Vec3::from(bone.position), 1e-2))
+        })
+    };
     let map: Vec<usize> = part.iter().enumerate()
-        .map(|(index, bone)| master.iter().position(|m| same(&m.name, &bone.name)).unwrap_or(index))
+        .map(|(index, bone)| {
+            if lines_up(index, bone) {
+                return index;
+            }
+            master.iter().position(|m| same(&m.name, &bone.name)).unwrap_or(index)
+        })
         .collect();
     map.iter().enumerate().any(|(index, mapped)| index != *mapped).then_some(map)
 }
@@ -3403,6 +3420,18 @@ pub fn labels_drawn(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn bone_map_keeps_a_misnamed_bone_that_lines_up_and_moves_a_reordered_one() {
+        let bone = |name: &str, parent: usize, x: f32| ue2_assets::Bone { name: name.into(), parent, rotation: [0.0, 0.0, 0.0, 1.0], position: [x, 0.0, 0.0] };
+        let master = [bone("Bip01", 0, 0.0), bone("Bip01_R_Finger01", 0, 1.0), bone("Bip01_L_Finger01", 0, -1.0), bone("Shield_L_Bone", 0, 5.0), bone("Weapon_L_Bone", 0, 6.0)];
+        // Like Fighter.MFighter_m001_g: bone 1 sits where the master's right finger is but is called the left one.
+        let misnamed = [bone("Bip01", 0, 0.0), bone("Bip01_L_Finger01", 0, 1.0), bone("Bip01_L_Finger01", 0, -1.0), bone("Shield_L_Bone", 0, 5.0), bone("Weapon_L_Bone", 0, 6.0)];
+        assert_eq!(super::bone_map(&misnamed, &master), None);
+        // Shield_/Weapon_ listed the other way round: those really are other bones and follow their names.
+        let swapped = [bone("Bip01", 0, 0.0), bone("Bip01_R_Finger01", 0, 1.0), bone("Bip01_L_Finger01", 0, -1.0), bone("Weapon_L_Bone", 0, 6.0), bone("Shield_L_Bone", 0, 5.0)];
+        assert_eq!(super::bone_map(&swapped, &master), Some(vec![0, 1, 2, 4, 3]));
+    }
+
     #[test]
     fn a_skill_the_effect_table_does_not_know_still_plays_its_cast_and_shot_sounds() {
         use killer_assets::skill_effects::{Phase, steps};
