@@ -2900,6 +2900,24 @@ fn spawned_anim() -> AnimPlayer {
     anim
 }
 
+/// `KILLER_DEMO_NPCS=id,id,...` (dev aid): replaces the demo's NPCs with the listed npcgrp ids in a row ahead of the
+/// player, facing the camera, `KILLER_DEMO_NPC_SPACING` units apart (default 45). Used to inspect models up close
+/// and to render contact sheets of the model sweep.
+pub fn demo_lineup(world: &mut World, anchor: Vec3, heading: i32, ids: &[i32], spacing: f32) {
+    let angle = heading as f32 * TAU / HEADING_UNITS_PER_TURN;
+    let forward = Vec3::new(angle.cos(), angle.sin(), 0.0);
+    let right = forward.cross(Vec3::Z);
+    world.entities.retain(|_, entity| !matches!(entity.kind, EntityKind::Npc { .. }));
+    let center = (ids.len().saturating_sub(1) as f32) * 0.5;
+    for (index, npc_id) in ids.iter().enumerate() {
+        let position = anchor + forward * 90.0 + right * ((index as f32 - center) * spacing);
+        let kind = EntityKind::Npc { npc_id: *npc_id, rhand: 0, chest: 0, lhand: 0, attackable: true };
+        let mut npc = demo_entity(2 + index as i32, kind, position, (heading + 32768).rem_euclid(65536), 24.0);
+        npc.name = format!("{npc_id}");
+        world.entities.insert(npc.object_id, npc);
+    }
+}
+
 pub fn demo_world(anchor: Vec3, heading: i32, crowd: usize) -> World {
     let angle = heading as f32 * TAU / HEADING_UNITS_PER_TURN;
     let forward = Vec3::new(angle.cos(), angle.sin(), 0.0);

@@ -1978,6 +1978,11 @@ impl App {
         self.neighbour_pending = None;
         if self.demo && self.net.is_none() && self.world.me.is_none() {
             self.world = characters::demo_world(camera.target, camera.facing(), self.demo_crowd);
+            if let Ok(list) = std::env::var("KILLER_DEMO_NPCS") {
+                let ids: Vec<i32> = list.split(',').filter_map(|id| id.trim().parse().ok()).collect();
+                let spacing = std::env::var("KILLER_DEMO_NPC_SPACING").ok().and_then(|s| s.parse().ok()).unwrap_or(45.0);
+                characters::demo_lineup(&mut self.world, camera.target, camera.facing(), &ids, spacing);
+            }
             ui_keys::demo_fill(&mut self.world);
             if let Some(ui) = self.game_ui.as_mut() {
                 let windows = std::env::var("KILLER_DEMO_WINDOWS").unwrap_or_default();
