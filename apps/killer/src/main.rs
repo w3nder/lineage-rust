@@ -134,7 +134,9 @@ fn init_logging() {
 
 #[cfg(not(any(target_os = "ios", target_os = "android")))]
 fn init_logging() {
-    env_logger::init();
+    // Without RUST_LOG, env_logger logs errors only, so the warnings about data the client does not support (once per
+    // class or sequence, see killer_assets::log_once) never reached a play log. RUST_LOG still overrides this.
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn,wgpu_hal=error,wgpu_core=error,naga=error")).init();
 }
 
 #[cfg(not(target_os = "android"))]

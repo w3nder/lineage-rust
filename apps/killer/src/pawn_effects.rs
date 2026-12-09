@@ -309,7 +309,7 @@ impl Effects {
     fn firecracker_asset(&mut self, client: &mut Client, options: &ClientOptions, class: &str) -> Option<EmitterAsset> {
         self.assets
             .entry(class.to_owned())
-            .or_insert_with(|| client.emitter_class(class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options)))
+            .or_insert_with(|| load_effect(client, class, options))
             .clone()
     }
 
@@ -517,6 +517,16 @@ fn sync_weapon_effects(renderer: &mut Renderer, cache: &mut CharacterCache, acti
     });
 }
 
+/// The effect asset of `class`, or None (logged once per class) when the class does not resolve to an Emitter the
+/// client can build; the effect is then dropped wherever it was spawned.
+fn load_effect(client: &mut Client, class: &str, options: &ClientOptions) -> Option<EmitterAsset> {
+    let Some(emitter) = client.emitter_class(class) else {
+        killer_assets::log_once::warn(&format!("effect class {class}"), || format!("efeito {class} não carregou (classe sem Emitter utilizável); não aparece"));
+        return None;
+    };
+    Some(killer_assets::scene::emitters::effect_asset(client, &emitter, options))
+}
+
 /// A skill on its own caster plans a projectile with nowhere to fly; its class never ends by itself.
 fn stranded(flying_class: bool, has_flight: bool) -> bool {
     flying_class && !has_flight
@@ -526,9 +536,7 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
     let exists = |object_id: i32| world.me.iter().any(|me| me.object_id == object_id) || world.entities.contains_key(&object_id);
     let respawn: Vec<TransientSpawn> = transients.respawn.drain(..).filter(|spawn| cache.transient_alive(spawn.handle, exists)).collect();
     for spawn in respawn.into_iter().chain(cache.take_transient_spawns()) {
-        let loaded = transients.assets.entry(spawn.class.clone()).or_insert_with(|| {
-            client.emitter_class(&spawn.class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options))
-        });
+        let loaded = transients.assets.entry(spawn.class.clone()).or_insert_with(|| load_effect(client, &spawn.class, options));
         let Some(mut asset) = loaded.clone() else {
             cache.forget_transient(spawn.handle);
             continue;
@@ -550,9 +558,7 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
         transients.spawned.insert(spawn.handle, spawn);
     }
     for class in cache.take_camera_effects() {
-        let loaded = transients.assets.entry(class.clone()).or_insert_with(|| {
-            client.emitter_class(&class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options))
-        });
+        let loaded = transients.assets.entry(class.clone()).or_insert_with(|| load_effect(client, &class, options));
         let Some(asset) = loaded.clone() else { continue };
         let id = renderer.add_effect(&asset, &mut BankSource { bank: &mut transients.bank, catalog: client.catalog() });
         transients.camera.push(id);
@@ -568,9 +574,7 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
         });
     }
     for spawn in cache.take_world_spawns() {
-        let loaded = transients.assets.entry(spawn.class.clone()).or_insert_with(|| {
-            client.emitter_class(&spawn.class).map(|emitter| killer_assets::scene::emitters::effect_asset(client, &emitter, options))
-        });
+        let loaded = transients.assets.entry(spawn.class.clone()).or_insert_with(|| load_effect(client, &spawn.class, options));
         let Some(mut asset) = loaded.clone() else { continue };
         let flying = *transients.flying.entry(spawn.class.clone()).or_insert_with(|| client.class_is_a(&spawn.class, PROJECTILE_BASE).unwrap_or(false));
         if stranded(flying, spawn.projectile.is_some()) {
@@ -620,7 +624,14 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
                 rotation: (!trailer.same_rotation).then_some(spawn.rotation),
                 relative_offset: trailer.relative_trail.then(|| glam::Vec3::from(trailer.relative_offset)),
             })),
-            Some(owner) if owner.relative => continue,
+            Some(owner) if owner.relative => {
+                // AActor::SpawnSkillEffect spawns a relative effect at the origin and leaves placing it to physTrailer;
+                // a class without Physics = PHYS_Trailer would stay at (0, 0, 0), so it is not drawn.
+                killer_assets::log_once::warn(&format!("relative non-trailer {}", spawn.class), || {
+                    format!("efeito {} relativo ao dono {} sem Physics = PHYS_Trailer ({}); não aparece", spawn.class, owner.object_id, trailer.physics)
+                });
+                continue;
+            }
             _ => None,
         };
         spawn.modifiers.apply(&mut asset.definition);

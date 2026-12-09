@@ -381,11 +381,29 @@ pub fn plan(phase: Phase, steps: &[Step], context: &Context) -> Vec<Planned> {
     let mut out: Vec<Planned> = Vec::new();
     for step in steps {
         match step {
-            Step::Spawn { class, site } => out.extend(spawn_planned(NODES, phase, class, &SITES[usize::from(*site)], context)),
+            Step::Spawn { class, site } => {
+                let site = &SITES[usize::from(*site)];
+                warn_unsupported_site(phase, class, site);
+                out.extend(spawn_planned(NODES, phase, class, site, context));
+            }
+            Step::Unsupported(reason) => crate::log_once::warn(&format!("skill step {reason}"), || {
+                format!("efeito de skill ({phase:?}): passo não suportado, ignorado: {reason}")
+            }),
             _ => modify(out.last_mut(), step, context),
         }
     }
     out
+}
+
+/// Logs (once per class) a spawn the planner drops because the original code computes its site from something the
+/// port does not model (`Site::Unsupported`). A site that fails to evaluate is not logged: that is normally a missing
+/// party (no target), which the original skips too.
+fn warn_unsupported_site(phase: Phase, class: &str, site: &Site) {
+    if let Site::Unsupported(reason) = site {
+        crate::log_once::warn(&format!("skill site {class}"), || {
+            format!("efeito {class} ({phase:?}) não aparece: posição não suportada ({reason})")
+        });
+    }
 }
 
 pub fn plan_spawn(phase: Phase, steps: &[Step], index: usize, context: &Context) -> Option<Planned> {

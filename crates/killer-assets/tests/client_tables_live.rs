@@ -189,6 +189,28 @@ fn skill_effect_classes_census() {
     for (skill, phases) in &hit {
         out += &format!("  {skill}\t{}\t{}\n", name(*skill), phases.iter().cloned().collect::<Vec<_>>().join(", "));
     }
+    // Spawns the planner drops because their site is computed from something the port does not model.
+    let mut unsupported: BTreeMap<i32, BTreeSet<String>> = BTreeMap::new();
+    let mut reasons: BTreeMap<&str, usize> = BTreeMap::new();
+    for phase in [Phase::Cast, Phase::PreShot, Phase::Shot] {
+        for skill in skills(phase).collect::<Vec<_>>() {
+            for env in [0u8, 1, 2, 3] {
+                for step in steps(phase, skill, env) {
+                    if let killer_assets::skill_effects::Step::Spawn { class, site } = step
+                        && let killer_assets::skill_effects::Site::Unsupported(reason) = killer_assets::skill_effects::SITES[usize::from(*site)]
+                    {
+                        if unsupported.entry(skill).or_default().insert(format!("{phase:?} {class}")) {
+                            *reasons.entry(reason.split(" (").next().unwrap_or(reason).split(" ('").next().unwrap_or(reason)).or_default() += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out += &format!("unsupported sites: {} skills, {} spawns; by reason {reasons:?}\n", unsupported.len(), unsupported.values().map(BTreeSet::len).sum::<usize>());
+    for (skill, phases) in &unsupported {
+        out += &format!("  {skill}\t{}\t{}\n", name(*skill), phases.iter().cloned().collect::<Vec<_>>().join(", "));
+    }
     eprint!("{out}");
     if let Ok(path) = std::env::var("CENSUS_OUT") {
         std::fs::write(path, out).unwrap();

@@ -1364,6 +1364,15 @@ impl LoadedCharacter {
             return Vec::new();
         }
         let sequence = channel.sequence.as_deref().and_then(|name| self.sequence(name));
+        if sequence.is_none()
+            && self.animation.is_some()
+            && let Some(name) = channel.sequence.as_deref()
+        {
+            let mesh = self.parts[self.master].1.lod.as_ref().map_or("?", |lod| lod.source.mesh.as_str());
+            killer_assets::log_once::warn(&format!("sequence {mesh} {name}"), || {
+                format!("malha {mesh}: animação sem a sequência {name}; fica na pose de ligação")
+            });
+        }
         let mut local = match sequence.and_then(|index| self.tracks(index).map(|tracks| (index, tracks))) {
             Some((index, (bones, sequence, tracks))) => match channel.tween_alpha() {
                 Some(alpha) => {
