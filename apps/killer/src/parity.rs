@@ -980,6 +980,63 @@ fn print_npc_sequence_sizes() {
     }
 }
 
+/// Every NPC class: each sequence its animnames section names (weapon 0) must exist in its mesh's animation; a missing
+/// one leaves the NPC in its bind pose for that action. SWEEP_OUT=<file> writes the list.
+#[test]
+#[ignore]
+fn every_npc_has_the_sequences_its_animnames_ask_for() {
+    use crate::characters::look;
+    let Some(mut client) = client() else { return };
+    let tables = client.tables().unwrap();
+    let mut shared = Shared::default();
+    let mut by_pair: BTreeMap<(String, String), Vec<u32>> = BTreeMap::new();
+    for npc in tables.npcgrp.iter() {
+        if npc.mesh.is_empty() {
+            continue;
+        }
+        let section = npc.class.rsplit('.').next().unwrap_or(&npc.class).to_ascii_lowercase();
+        by_pair.entry((npc.mesh.to_ascii_lowercase(), section)).or_default().push(npc.id);
+    }
+    let (mut checked, mut no_section, mut missing_total) = (0usize, 0usize, 0usize);
+    let mut lines = Vec::new();
+    let mut by_kind: BTreeMap<&str, usize> = BTreeMap::new();
+    for ((mesh, section), ids) in &by_pair {
+        let Some(set) = tables.anim_names.get(section) else {
+            no_section += 1;
+            let ids_text = ids.iter().take(10).map(u32::to_string).collect::<Vec<_>>().join(",");
+            lines.push(format!("{mesh}\t{section}\t{} npcs ({ids_text})\tno animnames section", ids.len()));
+            continue;
+        };
+        let key = AppearanceKey::Npc { npc_id: ids[0] as i32, equipped: Equipped::default() };
+        let Some(look) = look(key, &tables) else { continue };
+        let Some(mut character) = character(&mut client, &mut shared, key, &look.appearance) else { continue };
+        checked += 1;
+        let mut missing = Vec::new();
+        for kind in AnimKind::ALL {
+            if let Some(name) = set.name(kind, 0)
+                && !name.is_empty()
+                && character.sequence(name).is_none()
+            {
+                missing.push(format!("{}={name}", kind.key()));
+                *by_kind.entry(kind.key()).or_default() += ids.len();
+            }
+        }
+        if !missing.is_empty() {
+            missing_total += 1;
+            let ids_text = ids.iter().take(10).map(u32::to_string).collect::<Vec<_>>().join(",");
+            lines.push(format!("{mesh}\t{section}\t{} npcs ({ids_text})\t{}", ids.len(), missing.join(" ")));
+        }
+    }
+    let summary = format!("{checked} mesh/class pairs checked, {no_section} without an animnames section, {missing_total} missing sequences; NPC ids affected by kind {by_kind:?}");
+    eprintln!("{summary}");
+    for line in lines.iter().take(60) {
+        eprintln!("  {line}");
+    }
+    if let Ok(path) = std::env::var("SWEEP_OUT") {
+        std::fs::write(path, format!("{summary}\n{}\n", lines.join("\n"))).unwrap();
+    }
+}
+
 /// NPC=<id> (or ROW=<chargrp row> for a naked player): the most stretched edges of the wait pose, with the part, the
 /// vertices' bones and weights, to find the binding behind a spike.
 #[test]
