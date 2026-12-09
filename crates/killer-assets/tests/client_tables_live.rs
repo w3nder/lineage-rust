@@ -145,29 +145,54 @@ fn skill_cast_effect_classes_resolve() {
     }
 }
 
+/// Census of the skill effect classes the planner spawns. Lists every relative-trail class (bRelativeTrail, with its
+/// RelativeTrailOffset) and every affected skill with its name and phases. CENSUS_OUT=<file> also writes the list.
 #[test]
 #[ignore]
 fn skill_effect_classes_census() {
     use killer_assets::skill_effects::{Context, Phase, plan, skills, steps};
-    use std::collections::BTreeSet;
+    use std::collections::{BTreeMap, BTreeSet};
     let dir = PathBuf::from(std::env::var("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
     let mut client = Client::open(&dir).unwrap();
+    let language = client.client_language();
+    let tables = client.tables_for_language(&language).unwrap();
     let caster = killer_assets::skill_effects::Actor { radius: 8.0, height: 24.0, draw_scale: 1.0, skill_rate: 1.0, ..Default::default() };
     let context = Context { caster: Some(caster), target: Some(caster), cast_time: 1.0, ..Context::default() };
-    let (mut total, mut skills_hit, mut missing, mut relative) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+    let (mut total, mut missing) = (BTreeSet::new(), BTreeSet::new());
+    let mut relative: BTreeMap<&str, [f32; 3]> = BTreeMap::new();
+    let mut hit: BTreeMap<i32, BTreeSet<String>> = BTreeMap::new();
     for phase in [Phase::Cast, Phase::PreShot, Phase::Shot] {
         for skill in skills(phase).collect::<Vec<_>>() {
             for env in [0u8, 1, 2, 3] {
                 for planned in plan(phase, steps(phase, skill, env), &context) {
                     total.insert(planned.class);
-                    if client.emitter_class(planned.class).is_none() { missing.insert(planned.class); skills_hit.insert(skill); }
-                    else if client.trailer_class(planned.class).map(|t| t.relative_trail).unwrap_or(false) { relative.insert(planned.class); skills_hit.insert(skill); }
+                    if client.emitter_class(planned.class).is_none() {
+                        missing.insert(planned.class);
+                        hit.entry(skill).or_default().insert(format!("{phase:?} {} (no emitter)", planned.class));
+                    } else if let Ok(trailer) = client.trailer_class(planned.class)
+                        && trailer.relative_trail
+                    {
+                        relative.insert(planned.class, trailer.relative_offset);
+                        hit.entry(skill).or_default().insert(format!("{phase:?} {}", planned.class));
+                    }
                 }
             }
         }
     }
-    eprintln!("classes {} | no emitter {} | relative_trail (skipped) {} | skills affected {}", total.len(), missing.len(), relative.len(), skills_hit.len());
-    eprintln!("missing: {:?}", missing.iter().take(15).collect::<Vec<_>>());
+    let name = |skill: i32| tables.skillname.iter().filter(|((id, _), _)| *id == skill as u32).min_by_key(|((_, level), _)| *level).map_or(String::from("?"), |(_, n)| n.name.clone());
+    let mut out = format!("classes {} | no emitter {} | relative_trail {} | skills affected {}\n", total.len(), missing.len(), relative.len(), hit.len());
+    out += &format!("missing: {missing:?}\nrelative-trail classes (RelativeTrailOffset):\n");
+    for (class, offset) in &relative {
+        out += &format!("  {class} {offset:?}\n");
+    }
+    out += "skills:\n";
+    for (skill, phases) in &hit {
+        out += &format!("  {skill}\t{}\t{}\n", name(*skill), phases.iter().cloned().collect::<Vec<_>>().join(", "));
+    }
+    eprint!("{out}");
+    if let Ok(path) = std::env::var("CENSUS_OUT") {
+        std::fs::write(path, out).unwrap();
+    }
 }
 
 #[test]
@@ -194,4 +219,17 @@ fn dump_npcgrp_ids() {
     let tables = client.tables_for_language(&language).unwrap();
     let out: String = tables.npcgrp.iter().map(|n| format!("{}\t{}\t{}\n", n.id, n.class, n.mesh)).collect();
     std::fs::write(std::env::var("NPCGRP_OUT").expect("NPCGRP_OUT"), out).unwrap();
+}
+
+/// CLASS=Pkg.Class: every default property along the class chain (dev aid for porting class behaviour).
+#[test]
+#[ignore]
+fn print_class_defaults() {
+    let dir = PathBuf::from(std::env::var("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+    let mut client = Client::open(&dir).unwrap();
+    for class in std::env::var("CLASS").unwrap_or("LineageEffect.m_u000_b".into()).split(',') {
+        for line in client.class_defaults_dump(class).unwrap() {
+            eprintln!("{line}");
+        }
+    }
 }

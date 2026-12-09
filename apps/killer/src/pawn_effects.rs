@@ -615,15 +615,11 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
             trailer.same_rotation = same_rotation;
         }
         let follow = match spawn.owner {
-            Some(owner) if trailer.physics == killer_assets::client::PHYS_TRAILER => {
-                if trailer.relative_trail {
-                    continue;
-                }
-                Some((owner, characters::OwnerFollow {
-                    pre_pivot: trailer.pre_pivot.then_some(owner.pre_pivot),
-                    rotation: (!trailer.same_rotation).then_some(spawn.rotation),
-                }))
-            }
+            Some(owner) if trailer.physics == killer_assets::client::PHYS_TRAILER => Some((owner, characters::OwnerFollow {
+                pre_pivot: trailer.pre_pivot.then_some(owner.pre_pivot),
+                rotation: (!trailer.same_rotation).then_some(spawn.rotation),
+                relative_offset: trailer.relative_trail.then(|| glam::Vec3::from(trailer.relative_offset)),
+            })),
             Some(owner) if owner.relative => continue,
             _ => None,
         };
@@ -633,6 +629,9 @@ fn sync_transients(renderer: &mut Renderer, cache: &mut CharacterCache, transien
             renderer.set_effect_speed_rate(id, rate);
         }
         if let Some((owner, follow)) = follow {
+            if follow.relative_offset.is_some() {
+                log::debug!("efeito {} segue o dono {} como trailer relativo (bRelativeTrail)", spawn.class, owner.object_id);
+            }
             let handle = cache.follow_owner(owner.object_id, owner.key, follow);
             transients.active.insert(handle, id);
             let spawn = TransientSpawn { handle, class: spawn.class, stick_velocity: None, modifiers: spawn.modifiers, trailer: None };
