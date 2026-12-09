@@ -92,10 +92,15 @@ fn mesh_draws(client: &mut Client, loaded: &mut LoadedMeshes, actor: &ue2_level:
     let baked = level == 0 && baked_lighting_carries_light(actor.lighting.as_slice());
     let mut draws = Vec::new();
     for (section_index, section) in mesh.mesh.sections.iter().enumerate() {
-        let material_path = section_material(&actor.skins, &mesh.materials, section_index).unwrap_or_default();
-        let material = loaded.material(client, &material_path);
         let first = section.first_index as usize;
         let count = section.index_count() as usize;
+        if count == 0 {
+            // An empty section (the lobby ships L2_ship_L01_base/_mast have some, without a material) draws nothing;
+            // building it only asked the texture bank for an unnamed texture and logged a checkerboard.
+            continue;
+        }
+        let material_path = section_material(&actor.skins, &mesh.materials, section_index).unwrap_or_default();
+        let material = loaded.material(client, &material_path);
         let Some(section_indices) = mesh.mesh.indices.get(first..first + count) else { continue };
         let mut remap: HashMap<u16, u32> = HashMap::new();
         let mut vertices = Vec::new();
