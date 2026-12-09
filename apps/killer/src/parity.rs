@@ -754,3 +754,293 @@ fn npc_named_cat_queen_gets_its_textures_or_a_reason() {
     report.print("Cat Queen");
     assert!(report.data.is_empty(), "{:?}", report.data);
 }
+
+/// Skinned bounds of every part at `pose`, in mesh space (before the character's world matrix).
+fn posed_bounds(character: &LoadedCharacter, pose: &[Mat4], collision: Collision) -> Option<(Vec3, Vec3)> {
+    let (mut low, mut high) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for (part, (_, mesh)) in character.parts().iter().enumerate() {
+        if character.kind(part) != Some(PartKind::Skinned) {
+            continue;
+        }
+        let palette = character.palette(part, pose, collision)?;
+        for vertex in &mesh.vertices {
+            let bind = Vec3::from(vertex.position);
+            let skinned: Vec3 = vertex
+                .bones
+                .iter()
+                .zip(vertex.weights)
+                .filter(|(_, weight)| *weight > 0.0)
+                .map(|(bone, weight)| palette.get(*bone as usize).copied().unwrap_or(Mat4::IDENTITY).transform_point3(bind) * weight)
+                .sum();
+            low = low.min(skinned);
+            high = high.max(skinned);
+        }
+    }
+    low.is_finite().then_some((low, high))
+}
+
+fn bind_bounds(character: &LoadedCharacter) -> Option<(Vec3, Vec3)> {
+    let (mut low, mut high) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for (part, (_, mesh)) in character.parts().iter().enumerate() {
+        if character.kind(part) != Some(PartKind::Skinned) {
+            continue;
+        }
+        for vertex in &mesh.vertices {
+            low = low.min(Vec3::from(vertex.position));
+            high = high.max(Vec3::from(vertex.position));
+        }
+    }
+    low.is_finite().then_some((low, high))
+}
+
+/// Worst triangle-edge growth of the skinned parts over a few frames of `sequence`: (posed edge − bind edge) as a
+/// fraction of the bind-pose diagonal of the whole model. Sound skinning keeps every edge within a few percent of the
+/// model; a vertex bound to the wrong bone pulls a spike across it (the "stretched thumb" look).
+/// Returns (worst fraction, frame, edges growing by more than 25% of the model).
+fn worst_pose_ratio(character: &mut LoadedCharacter, sequence: usize, frames: u32) -> Option<(f32, f32)> {
+    worst_edge_stretch(character, sequence, frames).map(|(ratio, frame, _)| (ratio, frame))
+}
+
+fn worst_edge_stretch(character: &mut LoadedCharacter, sequence: usize, frames: u32) -> Option<(f32, f32, usize)> {
+    let collision = Collision { radius: 8.0, height: 24.0 };
+    let (low, high) = bind_bounds(character)?;
+    let diagonal = (high - low).length().max(1.0);
+    let last = frames.saturating_sub(1) as f32;
+    let mut worst = (0.0f32, 0.0f32, 0usize);
+    for step in 0..=4 {
+        let frame = last * step as f32 / 4.0;
+        let pose = character.frame_pose(sequence, frame);
+        let mut stretched = 0usize;
+        for (part, (_, mesh)) in character.parts().iter().enumerate() {
+            if character.kind(part) != Some(PartKind::Skinned) {
+                continue;
+            }
+            let palette = character.palette(part, &pose, collision)?;
+            let posed: Vec<Vec3> = mesh
+                .vertices
+                .iter()
+                .map(|v| {
+                    v.bones.iter().zip(v.weights).filter(|(_, w)| *w > 0.0)
+                        .map(|(b, w)| palette.get(*b as usize).copied().unwrap_or(Mat4::IDENTITY).transform_point3(Vec3::from(v.position)) * w)
+                        .sum()
+                })
+                .collect();
+            for triangle in mesh.indices.chunks_exact(3) {
+                for (a, b) in [(triangle[0], triangle[1]), (triangle[1], triangle[2]), (triangle[2], triangle[0])] {
+                    let (a, b) = (a as usize, b as usize);
+                    let (Some(va), Some(vb)) = (mesh.vertices.get(a), mesh.vertices.get(b)) else { continue };
+                    let bind = (Vec3::from(va.position) - Vec3::from(vb.position)).length();
+                    let ratio = ((posed[a] - posed[b]).length() - bind) / diagonal;
+                    if ratio > 0.25 {
+                        stretched += 1;
+                    }
+                    if ratio > worst.0 {
+                        worst.0 = ratio;
+                        worst.1 = frame;
+                    }
+                }
+            }
+        }
+        worst.2 = worst.2.max(stretched);
+    }
+    Some(worst)
+}
+
+/// Model sweep: every npcgrp mesh and every player class, posed in its wait animation, against its bind pose.
+/// SWEEP_OUT=<file.tsv> writes one line per mesh (ratio, mesh, sequence, npc ids, class), worst first.
+/// KILLER_CLIENT_DIR=~/L2C4 cargo +1.95.0 test --release -p killer every_skeletal_mesh_keeps_its_size -- --ignored --nocapture
+#[test]
+#[ignore]
+fn every_skeletal_mesh_keeps_its_size_in_its_wait_animation() {
+    use crate::characters::look;
+    let Some(mut client) = client() else { return };
+    let tables = client.tables().unwrap();
+    let mut shared = Shared::default();
+    let mut report = Report::default();
+    let mut by_mesh: BTreeMap<String, (Vec<u32>, String)> = BTreeMap::new();
+    for npc in tables.npcgrp.iter() {
+        if npc.mesh.is_empty() {
+            continue;
+        }
+        by_mesh.entry(npc.mesh.to_ascii_lowercase()).or_insert_with(|| (Vec::new(), npc.class.clone())).0.push(npc.id);
+    }
+    let mut rows: Vec<(f32, String)> = Vec::new();
+    for (mesh, (ids, class)) in &by_mesh {
+        report.count("malhas de NPC");
+        let key = AppearanceKey::Npc { npc_id: ids[0] as i32, equipped: Equipped::default() };
+        let Some(look) = look(key, &tables) else { continue };
+        let Some(mut character) = character(&mut client, &mut shared, key, &look.appearance) else {
+            report.data("não carregou", format!("{mesh} (npc {})", ids[0]));
+            continue;
+        };
+        let section = class.rsplit('.').next().unwrap_or(class).to_ascii_lowercase();
+        let name = tables.anim_names.get(&section).and_then(|set| set.name(AnimKind::Wait, 0)).map(str::to_owned);
+        let sequence = name.as_deref().and_then(|name| character.sequence(name)).or_else(|| character.sequence("wait"));
+        let Some(sequence) = sequence else {
+            report.data("sem animação de espera", format!("{mesh} (npc {}, seção {section}, nome {name:?})", ids[0]));
+            continue;
+        };
+        let frames = character.animation_frames(sequence);
+        let Some((ratio, frame)) = worst_pose_ratio(&mut character, sequence, frames) else { continue };
+        report.count("malhas posadas");
+        let badness = ratio;
+        if badness > 0.25 {
+            report.count("malhas com arestas esticadas (>25% do modelo)");
+        } else if badness > 0.10 {
+            report.count("malhas suspeitas (arestas >10% do modelo)");
+        }
+        let ids_text = ids.iter().take(12).map(u32::to_string).collect::<Vec<_>>().join(",");
+        rows.push((badness, format!("{ratio:.2}\t{mesh}\t{}\tframe {frame}\t{ids_text}\t{class}", name.unwrap_or_default())));
+    }
+    for (row, section, _, _) in CLASSES {
+        let appearance = player(&tables, row, 0, Equipped::default()).set_pawn_resource();
+        let key = AppearanceKey::Player { race: 0, class_id: row as i32, sex: 0, face: 0, hair_style: 0, hair_color: 0, equipped: Equipped::default(), enchant_effect: 0, hero: false, mounted: 0 };
+        let Some(mut character) = character(&mut client, &mut shared, key, &appearance) else { continue };
+        let Some(sequence) = wait_sequence(&mut character, &tables, section, 0) else { continue };
+        let frames = character.animation_frames(sequence);
+        let Some((ratio, frame)) = worst_pose_ratio(&mut character, sequence, frames) else { continue };
+        report.count("classes de jogador posadas");
+        let badness = ratio;
+        rows.push((badness, format!("{ratio:.2}\tplayer:{section}\twait\tframe {frame}\t-\t-")));
+    }
+    rows.sort_by(|a, b| b.0.total_cmp(&a.0));
+    for (_, row) in rows.iter().take(40) {
+        eprintln!("{row}");
+    }
+    if let Some(out) = std::env::var_os("SWEEP_OUT") {
+        std::fs::write(out, rows.iter().map(|(_, r)| format!("{r}\n")).collect::<String>()).unwrap();
+    }
+    report.print("pose de espera vs. pose de ligação");
+}
+
+/// MESHES=pkg.mesh,... prints a mesh's header (origin, rotation, scale, bounds) and its LOD levels.
+#[test]
+#[ignore]
+fn print_mesh_headers() {
+    let Some(mut client) = client() else { return };
+    for mesh in std::env::var("MESHES").unwrap_or("LineageMonsters.gremlin_m00".into()).split(',') {
+        let Some(m) = load_part(&mut client, &Part::new(mesh, vec![])) else { eprintln!("{mesh}: not loaded"); continue };
+        let weights_off = m.vertices.iter().filter(|v| (v.weights.iter().sum::<f32>() - 1.0).abs() > 0.02).count();
+        let bad_bone = m.vertices.iter().filter(|v| v.bones.iter().zip(v.weights).any(|(b, w)| w > 0.0 && *b as usize >= m.bones.len())).count();
+        eprintln!("{mesh}: origin {:?} rotation {:?} scale {:?} bbox {:?} sphere {:?} verts {} bones {} weights≠1 {weights_off} bone out of range {bad_bone} anim {:?}", m.origin, m.rotation, m.scale, m.bounding_box, m.bounding_sphere, m.vertices.len(), m.bones.len(), m.animation);
+        let lod = m.lod.as_ref().unwrap();
+        eprintln!("   lod settings {:?}", lod.settings);
+        for (i, level) in lod.levels.iter().enumerate() { eprintln!("   lod {i}: {level:?}"); }
+        for lod_index in 1..4 {
+            let Some(l) = killer_assets::characters::load_part_lod(&mut client, &Part::new(mesh, vec![]), lod_index) else { break };
+            let (lo, hi) = l.vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(Vec3::from(v.position)), hi.max(Vec3::from(v.position))));
+            let bad_bone = l.vertices.iter().filter(|v| v.bones.iter().zip(v.weights).any(|(b, w)| w > 0.0 && *b as usize >= l.bones.len())).count();
+            eprintln!("   lod {lod_index}: verts {} tris {} bounds {lo:?}..{hi:?} bone out of range {bad_bone}", l.vertices.len(), l.indices.len() / 3);
+        }
+        let (lo, hi) = m.vertices.iter().fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| (lo.min(Vec3::from(v.position)), hi.max(Vec3::from(v.position))));
+        eprintln!("   lod 0 vertex bounds {lo:?}..{hi:?}");
+    }
+}
+
+/// NPC=<id>: posed bounding diagonal / bind diagonal for every sequence of the NPC's animation (worst frame).
+#[test]
+#[ignore]
+fn print_npc_sequence_sizes() {
+    use crate::characters::look;
+    let Some(mut client) = client() else { return };
+    let tables = client.tables().unwrap();
+    let mut shared = Shared::default();
+    let id: i32 = std::env::var("NPC").ok().and_then(|s| s.parse().ok()).unwrap_or(1);
+    let key = AppearanceKey::Npc { npc_id: id, equipped: Equipped::default() };
+    let look = look(key, &tables).unwrap();
+    let mut character = character(&mut client, &mut shared, key, &look.appearance).unwrap();
+    let collision = Collision { radius: 8.0, height: 24.0 };
+    let pose = character.frame_pose(3.min(character.animation_sequences().len().saturating_sub(1)), 0.0);
+    for (part, (_, mesh)) in character.parts().iter().enumerate() {
+        let world = character.world(part, Vec3::ZERO, 0);
+        let palette = character.palette(part, &pose, collision);
+        let (mut lo, mut hi) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+        if let Some(palette) = &palette {
+            for v in &mesh.vertices {
+                let p: Vec3 = v.bones.iter().zip(v.weights).filter(|(_, w)| *w > 0.0).map(|(b, w)| palette[*b as usize].transform_point3(Vec3::from(v.position)) * w).sum();
+                let p = world.transform_point3(p);
+                lo = lo.min(p); hi = hi.max(p);
+            }
+        }
+        eprintln!("part {part}: slot {} {:?} kind {:?} verts {} bones {} scale {:?} world bounds {lo:?}..{hi:?}", mesh.slot, mesh.lod.as_ref().map(|l| l.source.mesh.clone()), character.kind(part), mesh.vertices.len(), mesh.bones.len(), mesh.scale);
+    }
+    eprintln!("appearance parts: {:?}", look.appearance.parts.iter().map(|p| (&p.mesh, p.slot, &p.placement)).collect::<Vec<_>>());
+    let (bl, bh) = bind_bounds(&character).unwrap();
+    let names: Vec<(String, u32)> = character.animation_sequences();
+    for (index, (name, frames)) in names.iter().enumerate() {
+        let mut worst = (0.0f32, 0.0f32, Vec3::ZERO, Vec3::ZERO);
+        for step in 0..=8 {
+            let frame = (*frames as f32 - 1.0).max(0.0) * step as f32 / 8.0;
+            let pose = character.frame_pose(index, frame);
+            let (l, h) = posed_bounds(&character, &pose, collision).unwrap();
+            let ratio = (h - l).length() / (bh - bl).length();
+            if ratio > worst.0 { worst = (ratio, frame, l, h); }
+        }
+        eprintln!("{index:3} {name:24} frames {frames:3}  worst {:.2} at {:.1}  {:?}..{:?}", worst.0, worst.1, worst.2, worst.3);
+    }
+}
+
+/// NPC=<id> (or ROW=<chargrp row> for a naked player): the most stretched edges of the wait pose, with the part, the
+/// vertices' bones and weights, to find the binding behind a spike.
+#[test]
+#[ignore]
+fn print_worst_stretched_edges() {
+    use crate::characters::look;
+    let Some(mut client) = client() else { return };
+    let tables = client.tables().unwrap();
+    let mut shared = Shared::default();
+    let (mut character, section) = if let Some(row) = std::env::var("ROW").ok().and_then(|s| s.parse::<usize>().ok()) {
+        let appearance = player(&tables, row, 0, Equipped::default()).set_pawn_resource();
+        let key = AppearanceKey::Player { race: 0, class_id: row as i32, sex: 0, face: 0, hair_style: 0, hair_color: 0, equipped: Equipped::default(), enchant_effect: 0, hero: false, mounted: 0 };
+        (character(&mut client, &mut shared, key, &appearance).unwrap(), CLASSES[row].1.to_string())
+    } else {
+        let id: u32 = std::env::var("NPC").ok().and_then(|s| s.parse().ok()).unwrap_or(7903);
+        let key = AppearanceKey::Npc { npc_id: id as i32, equipped: Equipped::default() };
+        let look = look(key, &tables).unwrap();
+        let class = tables.npcgrp.get(id).unwrap().class.clone();
+        (character(&mut client, &mut shared, key, &look.appearance).unwrap(), class.rsplit('.').next().unwrap().to_ascii_lowercase())
+    };
+    let name = tables.anim_names.get(&section).and_then(|set| set.name(AnimKind::Wait, 0)).unwrap().to_owned();
+    let sequence = character.sequence(&name).unwrap();
+    let frames = character.animation_frames(sequence);
+    let (_, frame, _) = worst_edge_stretch(&mut character, sequence, frames).unwrap();
+    let pose = character.frame_pose(sequence, frame);
+    let collision = Collision { radius: 8.0, height: 24.0 };
+    let master_bones: Vec<String> = character.master_mesh_ref().bones.iter().map(|b| b.name.clone()).collect();
+    let mut edges: Vec<(f32, String)> = Vec::new();
+    for (part, (_, mesh)) in character.parts().iter().enumerate() {
+        if character.kind(part) != Some(PartKind::Skinned) { continue; }
+        let palette = character.palette(part, &pose, collision).unwrap();
+        let posed: Vec<Vec3> = mesh.vertices.iter().map(|v| v.bones.iter().zip(v.weights).filter(|(_, w)| *w > 0.0).map(|(b, w)| palette[*b as usize].transform_point3(Vec3::from(v.position)) * w).sum()).collect();
+        let describe = |i: usize| { let v = &mesh.vertices[i]; v.bones.iter().zip(v.weights).filter(|(_, w)| *w > 0.0).map(|(b, w)| format!("{}={w:.2}", mesh.bones[*b as usize].name)).collect::<Vec<_>>().join(" ") };
+        for t in mesh.indices.chunks_exact(3) {
+            for (a, b) in [(t[0], t[1]), (t[1], t[2]), (t[2], t[0])] {
+                let (a, b) = (a as usize, b as usize);
+                let grow = (posed[a] - posed[b]).length() - (Vec3::from(mesh.vertices[a].position) - Vec3::from(mesh.vertices[b].position)).length();
+                if grow > 3.0 {
+                    edges.push((grow, format!("{:?} (part {part}, {} bones, master {}): +{grow:.1}  v{a} [{}] @ {:?} / v{b} [{}] @ {:?}", mesh.lod.as_ref().map(|l| &l.source.mesh), mesh.bones.len(), master_bones.len(), describe(a), Vec3::from(mesh.vertices[a].position), describe(b), Vec3::from(mesh.vertices[b].position))));
+                }
+            }
+        }
+    }
+    edges.sort_by(|a, b| b.0.total_cmp(&a.0));
+    eprintln!("{section} {name} frame {frame}: {} edges grew > 3 units", edges.len());
+    for (_, e) in edges.iter().take(12) { eprintln!("  {e}"); }
+}
+
+/// MESHES=a,b: the bone lists of two meshes side by side, by index, marking where names differ.
+#[test]
+#[ignore]
+fn print_bone_lists_side_by_side() {
+    let Some(mut client) = client() else { return };
+    let names = std::env::var("MESHES").unwrap_or("Fighter.MFighter_m000_f,Fighter.MFighter_m001_g".into());
+    let meshes: Vec<CharacterMesh> = names.split(',').map(|m| load_part(&mut client, &Part::new(m, vec![])).unwrap()).collect();
+    let (a, b) = (&meshes[0], &meshes[1]);
+    for i in 0..a.bones.len().max(b.bones.len()) {
+        let na = a.bones.get(i).map_or("-", |x| x.name.as_str());
+        let nb = b.bones.get(i).map_or("-", |x| x.name.as_str());
+        let same_pos = match (a.bones.get(i), b.bones.get(i)) { (Some(x), Some(y)) => Vec3::from(x.position).abs_diff_eq(Vec3::from(y.position), 1e-2), _ => false };
+        let mark = if bone_names_match(na, nb) { "" } else if same_pos { "  <- name differs, same bind position" } else { "  <- DIFFERS" };
+        eprintln!("{i:3} {na:24} {nb:24}{mark}");
+    }
+}

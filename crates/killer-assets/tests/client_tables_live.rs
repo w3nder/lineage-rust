@@ -182,3 +182,16 @@ fn npc_meshes_by_id() {
         eprintln!("npc {id}: {:?}", tables.npcgrp.get(id).map(|n| (&n.class, &n.mesh)));
     }
 }
+
+/// NPCGRP_OUT=<file>: writes every npcgrp id with its class and mesh (tab-separated), to cross-check the NPC ids a
+/// server sends against the client data (an unknown id draws the giant fallback rabbit).
+#[test]
+#[ignore]
+fn dump_npcgrp_ids() {
+    let dir = PathBuf::from(std::env::var("KILLER_CLIENT_DIR").expect("KILLER_CLIENT_DIR"));
+    let mut client = Client::open(&dir).unwrap();
+    let language = client.client_language();
+    let tables = client.tables_for_language(&language).unwrap();
+    let out: String = tables.npcgrp.iter().map(|n| format!("{}\t{}\t{}\n", n.id, n.class, n.mesh)).collect();
+    std::fs::write(std::env::var("NPCGRP_OUT").expect("NPCGRP_OUT"), out).unwrap();
+}

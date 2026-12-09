@@ -1373,6 +1373,21 @@ impl LoadedCharacter {
     }
 
     #[cfg(test)]
+    pub fn master_mesh_ref(&self) -> &CharacterMesh {
+        &self.parts[self.master].1
+    }
+
+    #[cfg(test)]
+    pub fn animation_sequences(&self) -> Vec<(String, u32)> {
+        self.animation.as_deref().map_or_else(Vec::new, |anim| anim.sequences.iter().map(|s| (s.name.clone(), s.frames)).collect())
+    }
+
+    #[cfg(test)]
+    pub fn animation_frames(&self, sequence: usize) -> u32 {
+        self.animation.as_deref().and_then(|anim| anim.sequences.get(sequence)).map_or(1, |s| s.frames)
+    }
+
+    #[cfg(test)]
     pub fn frame_pose(&mut self, sequence: usize, frame: f32) -> Vec<Mat4> {
         match self.tracks(sequence) {
             Some((bones, sequence, tracks)) => compose_pose(bones, &local_pose(sequence, bones, tracks, frame, false)),
@@ -5980,6 +5995,48 @@ mod tests {
         let shield_origin = (shield.world * shield.palette[0]).transform_point3(Vec3::ZERO);
         assert!((arm_world - shield_origin).length() < 1e-3, "{arm_world} {shield_origin}");
         assert_eq!(shield.palette.len(), killer.parts[8].1.bones.len());
+    }
+
+    /// The demo NPCs posed by the real frame pipeline (`instances`), measured in world space over 3 s of frames.
+    /// A part much larger than its collision cylinder is a stretched model (or the giant fallback rabbit of an
+    /// unknown NPC id, which the demo spawns on purpose as id 999999).
+    #[test]
+    #[ignore]
+    fn demo_npcs_keep_their_size_through_the_frame_pipeline() {
+        let Some(root) = std::env::var_os("KILLER_CLIENT_DIR").map(PathBuf::from) else { return };
+        let mut client = Client::open(&root).unwrap();
+        let tables = client.tables().unwrap();
+        let mut cache = CharacterCache::default();
+        let mut world = demo_world(Vec3::ZERO, 0, 0);
+        world.me = None;
+        instances(&mut world, &mut cache, &tables, &frame(0.0), |_| 0, |_| Sample::default(), |_, _| true);
+        let mut shared = Shared::default();
+        let mut next_id = 0usize;
+        load_into(&mut client, &mut shared, &mut cache, &tables, &mut next_id);
+        let meshes: HashMap<CharacterId, Arc<CharacterMesh>> = world.entities.values()
+            .filter_map(|e| appearance_key(&e.kind).and_then(|k| cache.get(k)))
+            .flat_map(|c| c.parts.iter().cloned())
+            .collect();
+        for step in 0..60 {
+            let shown = instances(&mut world, &mut cache, &tables, &frame(0.05), |_| 0, |_| Sample::default(), |_, _| true);
+            for instance in &shown {
+                let Some(mesh) = meshes.get(&instance.mesh) else { continue };
+                let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for v in &mesh.vertices {
+                    let p: Vec3 = v.bones.iter().zip(v.weights).filter(|(_, w)| *w > 0.0)
+                        .map(|(b, w)| (instance.world * instance.palette.get(*b as usize).copied().unwrap_or(Mat4::IDENTITY)).transform_point3(Vec3::from(v.position)) * w)
+                        .sum();
+                    low = low.min(p);
+                    high = high.max(p);
+                }
+                let size = high - low;
+                let entity = &world.entities[&instance.actor_id];
+                let fallback = matches!(entity.kind, EntityKind::Npc { npc_id, .. } if tables.npcgrp.get(npc_id as u32).is_none());
+                if size.max_element() > 6.0 * instance.collision_height.max(10.0) && !fallback {
+                    panic!("passo {step} ator {} {:?} malha {:?}: tamanho {size:.1}", instance.actor_id, entity.kind, mesh.lod.as_ref().map(|l| &l.source.mesh));
+                }
+            }
+        }
     }
 
     #[test]
