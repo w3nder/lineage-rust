@@ -155,6 +155,8 @@ fn run_login(
         let step = flow.step(&body)?;
         if let Some(key) = flow.take_session_key() {
             cipher = LoginCipher::session(&key);
+        } else if flow.is_retail() {
+            cipher = LoginCipher::c4_retail();
         }
         match step {
             LoginStep::Send(mut reply) => {

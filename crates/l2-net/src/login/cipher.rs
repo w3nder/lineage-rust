@@ -34,6 +34,13 @@ impl LoginCipher {
         Self { blowfish, scheme: Scheme::C4 }
     }
 
+    /// Retail C4 login (L2J Mobius C4): the C4 static key with the checksum in the last dword,
+    /// like the modern scheme, instead of the checksum + 4 zero bytes the plaintext-Init servers use.
+    pub fn c4_retail() -> Self {
+        let blowfish = BlowfishLE::new_from_slice(&C4_KEY).expect("chave de 21 bytes");
+        Self { blowfish, scheme: Scheme::Modern }
+    }
+
     pub fn init() -> Self {
         let blowfish = BlowfishLE::new_from_slice(&INIT_KEY).expect("chave de 16 bytes");
         Self { blowfish, scheme: Scheme::Modern }
@@ -197,6 +204,40 @@ mod tests {
         let mut sealed = cipher.seal(&[1, 2, 3, 4, 5]);
         sealed[0] ^= 1;
         assert!(matches!(cipher.open(&sealed), Err(CipherError::Checksum)));
+    }
+
+    /// What an L2J Mobius C4 login server sends: payload + 4 reserved bytes, zero padded to 8,
+    /// checksum in the last dword, Blowfish with the C4 static key.
+    fn mobius_c4_frame(cipher: &LoginCipher, payload: &[u8]) -> Vec<u8> {
+        let mut data = payload.to_vec();
+        data.extend_from_slice(&[0; 4]);
+        while !data.len().is_multiple_of(8) {
+            data.push(0);
+        }
+        let last = data.len() - 4;
+        let checksum = xor_words(&data[..last]);
+        data[last..].copy_from_slice(&checksum.to_le_bytes());
+        for block in data.as_chunks_mut::<8>().0 {
+            cipher.blowfish.encrypt_block(block.into());
+        }
+        data
+    }
+
+    #[test]
+    fn c4_retail_opens_mobius_frames_and_seals_what_mobius_verifies() {
+        let cipher = LoginCipher::c4_retail();
+        for len in [1usize, 5, 9, 59, 83] {
+            let payload: Vec<u8> = (0..len as u32).map(|i| (i * 7 + 3) as u8).collect();
+            let opened = cipher.open(&mobius_c4_frame(&cipher, &payload)).unwrap();
+            assert_eq!(&opened[..len], &payload[..]);
+            assert!(opened[len..].iter().all(|b| *b == 0));
+            let mut sealed = cipher.seal(&payload);
+            for block in sealed.as_chunks_mut::<8>().0 {
+                cipher.blowfish.decrypt_block(block.into());
+            }
+            let last = sealed.len() - 4;
+            assert_eq!(xor_words(&sealed[..last]), read_word(&sealed, last));
+        }
     }
 
     #[test]

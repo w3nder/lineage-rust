@@ -7,6 +7,7 @@ pub struct KeyError;
 pub const HIGH_FIVE_KEY_TAIL: [u8; 8] = [0xc8, 0x27, 0x93, 0x01, 0xa1, 0x6c, 0x31, 0x97];
 pub const HIGH_FIVE_KEY_PACKET_LEN: usize = 23;
 pub const OP_KEY_PACKET_HIGH_FIVE: u8 = 0x2e;
+pub const RETAIL_C4_KEY_PACKET_LEN: usize = 18;
 
 enum Keys {
     Narrow { tx: [u8; 8], rx: [u8; 8] },
@@ -19,6 +20,11 @@ pub struct GameCrypt {
 
 impl GameCrypt {
     pub fn from_key_packet(body: &[u8]) -> Result<Self, KeyError> {
+        // Retail C4 (L2J Mobius C4): opcode, result, the whole 8-byte key, server id, 1.
+        if body.len() == RETAIL_C4_KEY_PACKET_LEN && body[0] == 0 && body[1] == 1 {
+            let key: [u8; 8] = body[2..10].try_into().map_err(|_| KeyError)?;
+            return Ok(Self { keys: Keys::Narrow { tx: key, rx: key } });
+        }
         if body.len() != 14 || body[0] != 0 || body[1] != 1 || body[6..10] != [1, 0, 0, 0] {
             return Err(KeyError);
         }
@@ -121,6 +127,17 @@ mod tests {
         assert_eq!(c.narrow_tx(), [0, 0, 0, 0x80, 0xff, 0xff, 0xff, 0xff]);
         let c = GameCrypt::from_key_packet(&[0, 1, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0]).unwrap();
         assert_eq!(c.narrow_tx(), [1, 0, 0, 0, 0xa1, 0x6c, 0x54, 0x87]);
+    }
+
+    #[test]
+    fn retail_c4_key_packet_carries_the_whole_key() {
+        let key = [0x94, 0x35, 0x00, 0x00, 0xa1, 0x6c, 0x54, 0x87];
+        let mut body = vec![0, 1];
+        body.extend_from_slice(&key);
+        body.extend_from_slice(&[2, 0, 0, 0, 1, 0, 0, 0]);
+        assert_eq!(GameCrypt::from_key_packet(&body).unwrap().narrow_tx(), key);
+        body[1] = 0;
+        assert!(GameCrypt::from_key_packet(&body).is_err());
     }
 
     fn key_packet_high_five(key: [u8; 8]) -> Vec<u8> {

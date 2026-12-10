@@ -70,7 +70,14 @@ pub struct LoginFlow {
     choosing: bool,
     card: Option<(i32, i8)>,
     modern: Option<ModernState>,
+    retail: Option<RetailC4State>,
     characters: Vec<ServerCharacters>,
+}
+
+/// Retail C4 login (L2J Mobius C4): clear Init with an RSA modulus, then the C4 static key.
+struct RetailC4State {
+    session_id: i32,
+    modulus: [u8; 128],
 }
 
 struct ModernState {
@@ -87,7 +94,7 @@ impl LoginFlow {
         if !bounded(&user, 14) || !bounded(&password, 16) {
             return Err(LoginError::Malformed("conta até 14 bytes e senha até 16, sem NUL"));
         }
-        Ok(Self { phase: LoginPhase::Init, user, password, login_key: [0; 2], server: None, choosing: false, card: None, modern: None, characters: Vec::new() })
+        Ok(Self { phase: LoginPhase::Init, user, password, login_key: [0; 2], server: None, choosing: false, card: None, modern: None, retail: None, characters: Vec::new() })
     }
 
     pub fn card_answer(&self, card_id: i32, value: i32) -> Result<Vec<u8>, LoginError> {
@@ -109,6 +116,11 @@ impl LoginFlow {
 
     pub fn is_modern(&self) -> bool {
         self.modern.is_some()
+    }
+
+    /// True once a retail C4 Init arrived: from then on both directions use `LoginCipher::c4_retail`.
+    pub fn is_retail(&self) -> bool {
+        self.retail.is_some()
     }
 
     pub fn take_session_key(&mut self) -> Option<[u8; 16]> {
@@ -208,6 +220,23 @@ impl LoginFlow {
                 });
                 self.phase = LoginPhase::GameGuard;
                 Ok(LoginStep::Send(request_auth_game_guard(init.session_id, &init.guard)))
+            }
+            (LoginPhase::Init, OP_INIT) if self.modern.is_none() && super::packets::init_is_retail_c4(body) => {
+                let init = super::packets::read_init_retail_c4(body).ok_or(LoginError::Malformed("Init C4 retail malformado"))?;
+                self.retail = Some(RetailC4State { session_id: init.session_id, modulus: init.modulus });
+                self.phase = LoginPhase::GameGuard;
+                Ok(LoginStep::Send(request_auth_game_guard(init.session_id, &init.guard)))
+            }
+            (LoginPhase::GameGuard, OP_GAME_GUARD_AUTH) if self.retail.is_some() => {
+                let state = self.retail.as_ref().ok_or(LoginError::Phase)?;
+                if read_game_guard_auth(body)? != state.session_id {
+                    return Err(LoginError::Malformed("GGAuth com session id diferente do Init"));
+                }
+                let reply = super::packets::request_auth_login_retail_c4(&state.modulus, &self.user, &self.password)
+                    .ok_or(LoginError::Malformed("bloco RSA não pôde ser montado"))?;
+                self.password.fill(0);
+                self.phase = LoginPhase::LoginOk;
+                Ok(LoginStep::Send(reply))
             }
             (LoginPhase::GameGuard, OP_GAME_GUARD_AUTH) => {
                 let state = self.modern.as_ref().ok_or(LoginError::Phase)?;

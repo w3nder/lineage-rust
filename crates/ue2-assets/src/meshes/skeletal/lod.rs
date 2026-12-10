@@ -78,6 +78,18 @@ pub(super) fn read(reader: &mut Reader<'_>, bones: &[Bone], layout: Layout) -> R
         let mut lod = Lod { vertices: Vec::new(), indices: Vec::new(), sections: Vec::new() };
         soft_stream(&mut lod, &soft_sections, &soft_indices, soft)?;
         let weights = match layout {
+            // Interlude faces are rigid sections that name bone 0 (the root) and carry no influence tables;
+            // bound to the root, the head stays where a standing pawn's would be when the body sits or runs.
+            // Bind them to the head as the older layout does.
+            Layout::HighFive | Layout::Interlude
+                if bones.len() > 1
+                    && wedges.is_empty()
+                    && influences.is_empty()
+                    && !rigid_sections.is_empty()
+                    && rigid_sections.iter().all(|section| section.bone == 0) =>
+            {
+                fallback_rigid_weights(bones, rigid.len()).ok()
+            }
             Layout::HighFive | Layout::Interlude => None,
             Layout::Chronicle4 | Layout::Unlicensed => Some(rigid_weights(bones, rigid.len(), &wedges, &influences)?),
         };
