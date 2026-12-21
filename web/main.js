@@ -5,6 +5,7 @@ import {upgrade} from './upgrade.mjs';
 import {config} from './config.mjs';
 import {BrowserAudio} from './audio.mjs';
 import {PointerDelta,CursorBank} from './pointer.mjs';
+import {isPasteShortcut} from './paste-key.mjs';
 import {readStyle,withStyle} from './hud-style.mjs';
 import {LoadingModel,LoadingView,LOBBY_STAGES,WORLD_STAGES} from './loading.mjs';
 const canvas = document.querySelector('#game');
@@ -304,11 +305,8 @@ const keyboard = (event, pressed) => {
     if (!ready || document.activeElement !== canvas) return;
     // In the lobby, the paste shortcut is not forwarded as text. Leaving the keydown
     // default alone lets the browser fire its paste event, which carries the clipboard
-    // exactly once. AltGr arrives with altKey set and the AltGraph modifier state, and IME
-    // composition keeps typing, so both fall through and type normally. In the world the
-    // keydown keeps its existing route.
-    if (pressed && !worldVisible && (event.key === 'v' || event.key === 'V') && !event.isComposing && !event.altKey
-        && !(event.getModifierState?.('AltGraph')) && (event.ctrlKey || event.metaKey)) return;
+    // exactly once (see paste-key.mjs for how layouts are distinguished).
+    if (pressed && isPasteShortcut(event, !worldVisible)) return;
     if (event.altKey || /^F\d+$/.test(event.key) || ['Tab','Backspace',' ','ArrowUp','ArrowDown'].includes(event.key)) event.preventDefault();
     worker.postMessage({type:'keyboard',values:[event.key,event.keyCode,event.altKey,pressed,event.repeat]});
 };
