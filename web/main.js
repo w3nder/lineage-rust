@@ -5,6 +5,7 @@ import {upgrade} from './upgrade.mjs';
 import {config} from './config.mjs';
 import {BrowserAudio} from './audio.mjs';
 import {PointerDelta,CursorBank} from './pointer.mjs';
+import {isPasteShortcut} from './paste-key.mjs';
 import {readStyle,withStyle} from './hud-style.mjs';
 import {LoadingModel,LoadingView,LOBBY_STAGES,WORLD_STAGES} from './loading.mjs';
 const canvas = document.querySelector('#game');
@@ -302,6 +303,10 @@ const keys = new Set();
 const movement = () => worker.postMessage({ type: 'movement', values: [keys.has('KeyW'), keys.has('KeyS'), keys.has('KeyA'), keys.has('KeyD'), keys.has('ShiftLeft') || keys.has('ShiftRight')] });
 const keyboard = (event, pressed) => {
     if (!ready || document.activeElement !== canvas) return;
+    // In the lobby, the paste shortcut is not forwarded as text. Leaving the keydown
+    // default alone lets the browser fire its paste event, which carries the clipboard
+    // exactly once (see paste-key.mjs for how layouts are distinguished).
+    if (pressed && isPasteShortcut(event, !worldVisible)) return;
     if (event.altKey || /^F\d+$/.test(event.key) || ['Tab','Backspace',' ','ArrowUp','ArrowDown'].includes(event.key)) event.preventDefault();
     worker.postMessage({type:'keyboard',values:[event.key,event.keyCode,event.altKey,pressed,event.repeat]});
 };
@@ -327,7 +332,7 @@ if (config.clientUrl && (!mode || mode==='demo') && new URLSearchParams(location
 }
 
 canvas.addEventListener('paste',event=>{
-    if (!ready) return;
+    if (!ready || document.activeElement !== canvas) return;
     event.preventDefault();
     worker.postMessage({type:'paste',text:event.clipboardData?.getData('text/plain') || ''});
 });
