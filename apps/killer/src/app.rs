@@ -298,6 +298,7 @@ pub struct App {
     tables: Option<Arc<DatTables>>,
     tables_error: Option<String>,
     lobby_c4: Option<crate::lobby_c4::LobbyC4>,
+    autoplay: Option<crate::autoplay::Autoplay>,
     ping_rx: Option<std::sync::mpsc::Receiver<(u8, i32)>>,
     lobby_shift: bool,
     lobby_ctrl: bool,
@@ -470,6 +471,7 @@ impl App {
             tables: None,
             tables_error: None,
             lobby_c4: None,
+            autoplay: crate::autoplay::Autoplay::from_env(),
             ping_rx: None,
             lobby_shift: false,
             lobby_ctrl: false,
@@ -1980,6 +1982,11 @@ impl App {
         self.neighbour_pending = None;
         if self.demo && self.net.is_none() && self.world.me.is_none() {
             self.world = characters::demo_world(camera.target, camera.facing(), self.demo_crowd);
+            if let Ok(list) = std::env::var("KILLER_DEMO_NPCS") {
+                let ids: Vec<i32> = list.split(',').filter_map(|id| id.trim().parse().ok()).collect();
+                let spacing = std::env::var("KILLER_DEMO_NPC_SPACING").ok().and_then(|s| s.parse().ok()).unwrap_or(45.0);
+                characters::demo_lineup(&mut self.world, camera.target, camera.facing(), &ids, spacing);
+            }
             ui_keys::demo_fill(&mut self.world);
             if let Some(ui) = self.game_ui.as_mut() {
                 let windows = std::env::var("KILLER_DEMO_WINDOWS").unwrap_or_default();
@@ -4169,7 +4176,7 @@ impl App {
             egui.renderer.free_texture(id);
         }
         output.textures_delta.clear();
-        let settled = (self.world_view.is_some() || (self.screen != Screen::World && self.lobby.settled()))
+        let settled = (self.world_view.is_some() || (self.screen != Screen::World && self.lobby.settled() && self.autoplay.is_none()))
             && !self.cache.has_pending();
         if settled || self.load_error.is_some() || self.lobby.load_error.is_some() {
             self.frames_ready += 1;
@@ -4194,6 +4201,12 @@ impl App {
         match action {
             Some(Action::Leave) => self.leave(),
             None => {}
+        }
+        if lobby_commands.is_empty()
+            && self.screen != Screen::World
+            && let Some(command) = self.autoplay.as_mut().and_then(|autoplay| autoplay.next(&self.lobby))
+        {
+            lobby_commands.push(command);
         }
         let mut quit = false;
         self.run_lobby_commands(lobby_commands, &mut quit);

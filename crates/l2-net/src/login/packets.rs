@@ -48,7 +48,48 @@ impl GameServer {
 }
 
 pub fn init_is_plaintext(body: &[u8]) -> bool {
-    body.len() == 9 && body[0] == OP_INIT
+    (body.len() == 9 && body[0] == OP_INIT) || init_is_retail_c4(body)
+}
+
+/// Retail C4 Init (L2J Mobius C4): sent in clear, protocol 0xc621, scrambled RSA modulus and the
+/// GameGuard dwords, no Blowfish key (the C4 static key stays in use).
+pub const RETAIL_C4_INIT_LEN: usize = 1 + 4 + 4 + 128 + 16;
+
+pub fn init_is_retail_c4(body: &[u8]) -> bool {
+    body.len() >= RETAIL_C4_INIT_LEN
+        && body[0] == OP_INIT
+        && i32::from_le_bytes([body[5], body[6], body[7], body[8]]) == super::flow::INIT_PROTOCOL_MODERN
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InitRetailC4 {
+    pub session_id: i32,
+    pub modulus: [u8; 128],
+    pub guard: [u8; 16],
+}
+
+pub fn read_init_retail_c4(body: &[u8]) -> Option<InitRetailC4> {
+    if !init_is_retail_c4(body) {
+        return None;
+    }
+    let mut r = Reader::new(body);
+    r.read_c().ok()?;
+    let session_id = r.read_d().ok()?;
+    r.read_d().ok()?;
+    let mut modulus: [u8; 128] = r.read_b(128).ok()?.try_into().ok()?;
+    super::rsa::unscramble_modulus(&mut modulus);
+    let guard = r.read_b(16).ok()?.try_into().ok()?;
+    Some(InitRetailC4 { session_id, modulus, guard })
+}
+
+pub fn request_auth_login_retail_c4(modulus: &[u8; 128], user: &[u8], password: &[u8]) -> Option<Vec<u8>> {
+    let mut block = super::rsa::credentials_block_c4(user, password)?;
+    let sealed = super::rsa::encrypt_no_padding(modulus, &block);
+    block.fill(0);
+    let mut w = Writer::new();
+    w.write_c(OP_REQUEST_AUTH_LOGIN);
+    w.write_b(&sealed?);
+    Some(w.into_bytes())
 }
 
 pub fn read_key_pair(body: &[u8]) -> Result<[u32; 2]> {

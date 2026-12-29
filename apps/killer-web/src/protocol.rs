@@ -40,13 +40,14 @@ pub struct Login {
     frames: Frames,
     first: bool,
     servers: Vec<GameServer>,
+    retail: bool,
     pub refusal: Option<u8>,
     pub blocked: Option<(Option<u32>,Vec<String>)>,
 }
 
 impl Login {
     pub fn new(account: &str, password: &str) -> Result<Self,String> {
-        Ok(Self {flow:LoginFlow::choosing(account,password).map_err(|e|e.to_string())?,cipher:LoginCipher::c4(),frames:Frames::default(),first:true,servers:Vec::new(),refusal:None,blocked:None})
+        Ok(Self {flow:LoginFlow::choosing(account,password).map_err(|e|e.to_string())?,cipher:LoginCipher::c4(),frames:Frames::default(),first:true,servers:Vec::new(),retail:false,refusal:None,blocked:None})
     }
 
     pub fn receive(&mut self, bytes: &[u8]) -> Result<Vec<LoginUpdate>,String> {
@@ -63,6 +64,10 @@ impl Login {
                 }
                 e.to_string()
             })?;
+            if self.flow.is_retail() && !self.retail {
+                self.retail = true;
+                self.cipher = LoginCipher::c4_retail();
+            }
             match step {
                 LoginStep::Send(mut body) => {
                     updates.push(LoginUpdate::Send(l2_net::transport::frame::encode(&self.cipher.seal(&body))));

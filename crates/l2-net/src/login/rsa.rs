@@ -5,6 +5,9 @@ pub const USER_OFFSET: usize = 0x5e;
 pub const USER_LEN: usize = 14;
 pub const PASSWORD_OFFSET: usize = 0x6c;
 pub const PASSWORD_LEN: usize = 16;
+/// Retail C4 (L2J Mobius C4 `RequestAuthLogin`) reads the account at 0x62 and the password at 0x70.
+pub const USER_OFFSET_C4: usize = 0x62;
+pub const PASSWORD_OFFSET_C4: usize = 0x70;
 const EXPONENT: u32 = 0x10001;
 
 pub fn unscramble_modulus(n: &mut [u8; BLOCK_LEN]) {
@@ -23,12 +26,20 @@ pub fn unscramble_modulus(n: &mut [u8; BLOCK_LEN]) {
 }
 
 pub fn credentials_block(user: &[u8], password: &[u8]) -> Option<[u8; BLOCK_LEN]> {
+    credentials_block_at(user, password, USER_OFFSET, PASSWORD_OFFSET)
+}
+
+pub fn credentials_block_c4(user: &[u8], password: &[u8]) -> Option<[u8; BLOCK_LEN]> {
+    credentials_block_at(user, password, USER_OFFSET_C4, PASSWORD_OFFSET_C4)
+}
+
+fn credentials_block_at(user: &[u8], password: &[u8], user_offset: usize, password_offset: usize) -> Option<[u8; BLOCK_LEN]> {
     if user.len() > USER_LEN || password.len() > PASSWORD_LEN {
         return None;
     }
     let mut block = [0u8; BLOCK_LEN];
-    block[USER_OFFSET..USER_OFFSET + user.len()].copy_from_slice(user);
-    block[PASSWORD_OFFSET..PASSWORD_OFFSET + password.len()].copy_from_slice(password);
+    block[user_offset..user_offset + user.len()].copy_from_slice(user);
+    block[password_offset..password_offset + password.len()].copy_from_slice(password);
     Some(block)
 }
 

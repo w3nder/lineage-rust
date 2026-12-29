@@ -16,13 +16,16 @@ use thiserror::Error;
 use ue2_level::Level;
 use ue2_package::{ObjectRef, Package};
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct TrailerClass {
     pub physics: u8,
     pub pre_pivot: bool,
     pub same_rotation: bool,
     pub relative_trail: bool,
     pub no_owner_destroy: bool,
+    /// `Actor.RelativeTrailOffset` (the vector at `+0x68` that the `bRelativeTrail` branch of `physTrailer` rotates
+    /// by the owner's rotation).
+    pub relative_offset: [f32; 3],
 }
 
 pub const PHYS_TRAILER: u8 = 10;
@@ -410,10 +413,13 @@ impl Client {
 
     /// Propriedades de `AActor::physTrailer` (0x105fe4c0) lidas dos padrões da classe: `Physics` (10 = trailer, o ramo
     /// `cmp cl, 0xa`) e os bits `bTrailerPrePivot` (0x40000), `bTrailerSameRotation` (0x20000), `bRelativeTrail`
-    /// (0x100000) e `bTrailerNoOwnerDestroy` (0x80000) testados nesse ramo.
+    /// (0x100000) e `bTrailerNoOwnerDestroy` (0x80000) testados nesse ramo, mais `RelativeTrailOffset` (o vetor em
+    /// `+0x68` do ator que o ramo `bRelativeTrail` gira pela rotação do dono). No Engine.dll C4 de `~/L2C4` (base
+    /// 0x10300000) a função começa em 0x105fe2c0 (export `?physTrailer@AActor@@QAEXM@Z`).
     pub fn trailer_class(&mut self, path: &str) -> Result<TrailerClass,AssetError> {
         let flags = self.class_boolean_defaults(path,&["bTrailerPrePivot","bTrailerSameRotation","bRelativeTrail","bTrailerNoOwnerDestroy"])?;
         let physics = self.class_byte_defaults(path,&["Physics"])?;
+        let offset = self.class_vector_defaults(path,&["RelativeTrailOffset"])?;
         let flag = |name: &str| flags.get(name).copied().unwrap_or(false);
         Ok(TrailerClass {
             physics: physics.get("Physics").copied().unwrap_or(0),
@@ -421,6 +427,7 @@ impl Client {
             same_rotation: flag("bTrailerSameRotation"),
             relative_trail: flag("bRelativeTrail"),
             no_owner_destroy: flag("bTrailerNoOwnerDestroy"),
+            relative_offset: offset.get("RelativeTrailOffset").copied().unwrap_or([0.0; 3]),
         })
     }
 
@@ -524,6 +531,44 @@ impl Client {
             }
             current = match export.super_class {
                 ObjectRef::Null => return Ok(result),
+                ObjectRef::Export(_) => format!("{package_name}.{}",package.object_path(export.super_class)),
+                ObjectRef::Import(_) => package.object_path(export.super_class),
+            };
+        }
+    }
+
+    /// Dev aid: every default property along `path`'s class chain, most derived first, as `Class.Name = value`
+    /// (vectors, rotators, floats, ints and bools decoded; others shown raw).
+    pub fn class_defaults_dump(&mut self, path: &str) -> Result<Vec<String>,AssetError> {
+        let mut current = path.to_owned();
+        let mut visited = HashSet::new();
+        let mut lines = Vec::new();
+        loop {
+            if !visited.insert(current.to_ascii_lowercase()) {
+                return Ok(lines);
+            }
+            let Some((package_name,class)) = current.split_once('.').map(|(p,c)| (p.to_owned(),c.to_owned())) else { return Ok(lines) };
+            let key = package_name.to_ascii_lowercase();
+            if !matches!(self.script_packages.get(&key),Some(Some(_))) {
+                let file = self.read_system_file(&format!("{package_name}.u"))?;
+                let package = Package::parse(&file).map_err(|e| AssetError::Package(format!("{package_name}: {e:?}")))?;
+                self.script_packages.insert(key.clone(),Some((file,package)));
+            }
+            let (file,package) = self.script_packages.get(&key).and_then(Option::as_ref).ok_or_else(|| AssetError::NotFound(current.clone()))?;
+            let Some(export) = package.exports().iter().find(|export| package.class_name(export)=="Class" && package.name(export.name).eq_ignore_ascii_case(&class)) else { return Ok(lines) };
+            let properties = ue2_assets::class_default_properties(package,file,export).map_err(|e| AssetError::Package(format!("{current}: {e:?}")))?;
+            for property in &properties {
+                let value = property.vector().map(|v| format!("{v:?}"))
+                    .or_else(|| property.rotator().map(|r| format!("rot {r:?}")))
+                    .or_else(|| property.float().map(|f| format!("{f}")))
+                    .or_else(|| property.int().map(|i| format!("int {i}")))
+                    .or_else(|| property.byte().map(|b| format!("byte {b}")))
+                    .or_else(|| property.object(package).map(|o| package.object_path(o)))
+                    .unwrap_or_else(|| format!("{property:?}"));
+                lines.push(format!("{current}.{}[{}] = {value}", property.name, property.index));
+            }
+            current = match export.super_class {
+                ObjectRef::Null => return Ok(lines),
                 ObjectRef::Export(_) => format!("{package_name}.{}",package.object_path(export.super_class)),
                 ObjectRef::Import(_) => package.object_path(export.super_class),
             };
@@ -698,7 +743,14 @@ impl Client {
             debug_ini: self.read_system_text("L2Debug.ini").unwrap_or_default(),
             mobskillanimgrp: mobskillanimgrp::by_npc_skill(self.table("mobskillanimgrp.dat", mobskillanimgrp::read)?),
             actions: self.table(&language.table_name("actionname"), actionname::read)?,
-            commandname: commandname::by_name(self.table(&language.table_name("commandname"), commandname::read)?),
+            // Optional: some repacked C4 clients ship it under an encryption this reader lacks (Lineage2Ver412); only macros use it.
+            commandname: match self.table(&language.table_name("commandname"), commandname::read) {
+                Ok(rows) => commandname::by_name(rows),
+                Err(error) => {
+                    log::warn!("{error}; macros will not recognise chat commands");
+                    HashMap::new()
+                }
+            },
             soulshot: crate::shots::SoulShotData::parse(&self.read_system_text("soulshot.int").unwrap_or_default()),
             obscene: self.table_as(&language.table_name("obscene"), l2_dat::obscene::read_as).unwrap_or_default(),
             musicinfo: self.table("musicinfo.dat", l2_dat::musicinfo::read).map(|rows| rows.into_iter().map(|row| (row.id, row.titles)).collect()).unwrap_or_default(),

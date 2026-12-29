@@ -397,10 +397,22 @@ pub struct Transient {
 
 /// `AActor::physTrailer` (0x105fe4c0), ramo `Physics == 10`: posição = `Owner.Location` mais o `TrailerPrePivot` quando a
 /// classe tem `bTrailerPrePivot`; rotação = `Owner.Rotation` quando tem `bTrailerSameRotation`, senão a do próprio ator.
+/// Com `bRelativeTrail` a posição é `Owner.Location` mais `RelativeTrailOffset` girado pela rotação do dono, e o
+/// `TrailerPrePivot` é ignorado (ver `killer_assets::physics_trailer`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct OwnerFollow {
     pub pre_pivot: Option<Vec3>,
     pub rotation: Option<[i32; 3]>,
+    pub relative_offset: Option<Vec3>,
+}
+
+impl OwnerFollow {
+    pub fn location(&self, owner: Vec3, owner_rotation: [i32; 3]) -> Vec3 {
+        match self.relative_offset {
+            Some(offset) => owner + Vec3::from(killer_assets::physics_trailer::relative_offset(owner_rotation, offset.to_array())),
+            None => owner + self.pre_pivot.unwrap_or(Vec3::ZERO),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -941,8 +953,12 @@ pub fn light_actor(
     let Some(actor) = &light.actor else { return pawn };
     let follow = trailers
         .get(actor.class)
-        .filter(|trailer| trailer.physics == killer_assets::client::PHYS_TRAILER && !trailer.relative_trail)
-        .map(|trailer| killer_assets::pawn_light::TrailerFollow { pre_pivot: trailer.pre_pivot, same_rotation: trailer.same_rotation });
+        .filter(|trailer| trailer.physics == killer_assets::client::PHYS_TRAILER)
+        .map(|trailer| killer_assets::pawn_light::TrailerFollow {
+            pre_pivot: trailer.pre_pivot,
+            same_rotation: trailer.same_rotation,
+            relative_offset: trailer.relative_trail.then_some(trailer.relative_offset),
+        });
     killer_assets::pawn_light::follow_actor(actor, pawn, follow)
 }
 
@@ -1171,6 +1187,8 @@ pub struct LoadedCharacter {
     weapon_type: usize,
     master: usize,
     kinds: Vec<PartKind>,
+    /// Per part: its bone index -> the master's bone of the same name, when the orders differ.
+    bone_maps: Vec<Option<Vec<usize>>>,
     damage_bones: killer_assets::damage_act::DamageBones,
     damage_effect: Option<String>,
 }
@@ -1194,6 +1212,7 @@ impl LoadedCharacter {
         let dual_fist_hand = hand.filter(|_| is_dual_fist(weapon_type as u32));
         let kinds =
             parts.iter().filter_map(|(_, mesh)| master_mesh.as_ref().map(|master| part_kind(mesh, master, draw_scale, dual_fist_hand))).collect();
+        let bone_maps = parts.iter().map(|(_, mesh)| master_mesh.as_ref().and_then(|master| bone_map(&mesh.bones, &master.bones))).collect();
         Some(Self {
             render_defaults: None,
             effects: Vec::new(),
@@ -1206,6 +1225,7 @@ impl LoadedCharacter {
             weapon_type,
             master,
             kinds,
+            bone_maps,
             damage_bones: killer_assets::damage_act::DamageBones::default(),
             damage_effect: None,
         })
@@ -1344,6 +1364,15 @@ impl LoadedCharacter {
             return Vec::new();
         }
         let sequence = channel.sequence.as_deref().and_then(|name| self.sequence(name));
+        if sequence.is_none()
+            && self.animation.is_some()
+            && let Some(name) = channel.sequence.as_deref()
+        {
+            let mesh = self.parts[self.master].1.lod.as_ref().map_or("?", |lod| lod.source.mesh.as_str());
+            killer_assets::log_once::warn(&format!("sequence {mesh} {name}"), || {
+                format!("malha {mesh}: animação sem a sequência {name}; fica na pose de ligação")
+            });
+        }
         let mut local = match sequence.and_then(|index| self.tracks(index).map(|tracks| (index, tracks))) {
             Some((index, (bones, sequence, tracks))) => match channel.tween_alpha() {
                 Some(alpha) => {
@@ -1366,6 +1395,21 @@ impl LoadedCharacter {
             Some(scalers) => killer_assets::animation::compose_scaled_pose(bones, &local, &scalers.factors(bones.len())),
             None => compose_pose(bones, &local),
         }
+    }
+
+    #[cfg(test)]
+    pub fn master_mesh_ref(&self) -> &CharacterMesh {
+        &self.parts[self.master].1
+    }
+
+    #[cfg(test)]
+    pub fn animation_sequences(&self) -> Vec<(String, u32)> {
+        self.animation.as_deref().map_or_else(Vec::new, |anim| anim.sequences.iter().map(|s| (s.name.clone(), s.frames)).collect())
+    }
+
+    #[cfg(test)]
+    pub fn animation_frames(&self, sequence: usize) -> u32 {
+        self.animation.as_deref().and_then(|anim| anim.sequences.get(sequence)).map_or(1, |s| s.frames)
     }
 
     #[cfg(test)]
@@ -1405,6 +1449,7 @@ impl LoadedCharacter {
             PartKind::Skinned => Some(
                 (0..mesh.bones.len())
                     .map(|b| {
+                        let b = self.bone_maps.get(part).and_then(|map| map.as_ref()).map_or(b, |map| map[b]);
                         master_pose.get(b).zip(master.inverse_bind.get(b)).map_or(Mat4::IDENTITY, |(p, i)| *p * *i)
                     })
                     .collect(),
@@ -1429,6 +1474,33 @@ impl LoadedCharacter {
             }
         }
     }
+}
+
+/// Skin a part by bone name: armor, face and hair meshes of one race may list the same bones in another order
+/// (Interlude ships such meshes), and by index the head then follows a shoulder or a hand bone.
+///
+/// A bone that already lines up with the master's bone of the same index (same parent, same bind position) keeps
+/// its index even when the names differ: some C4 meshes carry misnamed bones, e.g. `Fighter.MFighter_m001_g` (the
+/// male human fighter's starter gloves) calls the right hand's bone 27 `Bip01_L_Finger01` where the body has
+/// `Bip01_R_Finger01`. Matching that name sent the right-hand glove vertices to the left finger and pulled a spike
+/// across the body. Only bones that really moved (Shield_/Weapon_ swaps, Interlude reorders) are matched by name.
+fn bone_map(part: &[Bone], master: &[Bone]) -> Option<Vec<usize>> {
+    let same = |a: &str, b: &str| a.len() == b.len() && a.bytes().zip(b.bytes()).all(|(a, b)| a.eq_ignore_ascii_case(&b) || matches!((a, b), (b' ', b'_') | (b'_', b' ')));
+    let lines_up = |index: usize, bone: &Bone| {
+        master.get(index).is_some_and(|m| {
+            same(&m.name, &bone.name)
+                || (m.parent == bone.parent && Vec3::from(m.position).abs_diff_eq(Vec3::from(bone.position), 1e-2))
+        })
+    };
+    let map: Vec<usize> = part.iter().enumerate()
+        .map(|(index, bone)| {
+            if lines_up(index, bone) {
+                return index;
+            }
+            master.iter().position(|m| same(&m.name, &bone.name)).unwrap_or(index)
+        })
+        .collect();
+    map.iter().enumerate().any(|(index, mapped)| index != *mapped).then_some(map)
 }
 
 fn part_kind(mesh: &CharacterMesh, master: &CharacterMesh, draw_scale: f32, dual_fist_hand: Option<Vec3>) -> PartKind {
@@ -1774,7 +1846,7 @@ impl CharacterCache {
     pub fn spawn_owner_effect(&mut self, object_id: i32, key: AppearanceKey, class: &str) -> u64 {
         let handle = self.next_transient;
         self.next_transient += 1;
-        let follow = OwnerFollow { pre_pivot: None, rotation: None };
+        let follow = OwnerFollow { pre_pivot: None, rotation: None, relative_offset: None };
         self.transients.push(Transient { handle, object_id, key, bone: None, yaw: 0, relative: Vec3::ZERO, follow: Some(follow), owner_rotation: false, ribbon: false, life: None });
         self.transient_spawns.push(TransientSpawn { handle, class: class.to_owned(), stick_velocity: None, modifiers: EffectModifiers::default(), trailer: None });
         handle
@@ -2426,7 +2498,7 @@ pub fn instances_drawn(
                 if let Some(follow) = transient.follow {
                     cache.transient_frames.push(TransientFrame {
                         handle: transient.handle,
-                        location: entity.position + follow.pre_pivot.unwrap_or(Vec3::ZERO),
+                        location: follow.location(entity.position, [0, entity.heading, 0]),
                         rotation: follow.rotation.unwrap_or([0, entity.heading, 0]),
                         zone,
                         ribbon: None,
@@ -2851,6 +2923,24 @@ fn spawned_anim() -> AnimPlayer {
     let mut anim = AnimPlayer::default();
     anim.push(Trigger::Spawn);
     anim
+}
+
+/// `KILLER_DEMO_NPCS=id,id,...` (dev aid): replaces the demo's NPCs with the listed npcgrp ids in a row ahead of the
+/// player, facing the camera, `KILLER_DEMO_NPC_SPACING` units apart (default 45). Used to inspect models up close
+/// and to render contact sheets of the model sweep.
+pub fn demo_lineup(world: &mut World, anchor: Vec3, heading: i32, ids: &[i32], spacing: f32) {
+    let angle = heading as f32 * TAU / HEADING_UNITS_PER_TURN;
+    let forward = Vec3::new(angle.cos(), angle.sin(), 0.0);
+    let right = forward.cross(Vec3::Z);
+    world.entities.retain(|_, entity| !matches!(entity.kind, EntityKind::Npc { .. }));
+    let center = (ids.len().saturating_sub(1) as f32) * 0.5;
+    for (index, npc_id) in ids.iter().enumerate() {
+        let position = anchor + forward * 90.0 + right * ((index as f32 - center) * spacing);
+        let kind = EntityKind::Npc { npc_id: *npc_id, rhand: 0, chest: 0, lhand: 0, attackable: true };
+        let mut npc = demo_entity(2 + index as i32, kind, position, (heading + 32768).rem_euclid(65536), 24.0);
+        npc.name = format!("{npc_id}");
+        world.entities.insert(npc.object_id, npc);
+    }
 }
 
 pub fn demo_world(anchor: Vec3, heading: i32, crowd: usize) -> World {
@@ -3374,6 +3464,18 @@ pub fn labels_drawn(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn bone_map_keeps_a_misnamed_bone_that_lines_up_and_moves_a_reordered_one() {
+        let bone = |name: &str, parent: usize, x: f32| ue2_assets::Bone { name: name.into(), parent, rotation: [0.0, 0.0, 0.0, 1.0], position: [x, 0.0, 0.0] };
+        let master = [bone("Bip01", 0, 0.0), bone("Bip01_R_Finger01", 0, 1.0), bone("Bip01_L_Finger01", 0, -1.0), bone("Shield_L_Bone", 0, 5.0), bone("Weapon_L_Bone", 0, 6.0)];
+        // Like Fighter.MFighter_m001_g: bone 1 sits where the master's right finger is but is called the left one.
+        let misnamed = [bone("Bip01", 0, 0.0), bone("Bip01_L_Finger01", 0, 1.0), bone("Bip01_L_Finger01", 0, -1.0), bone("Shield_L_Bone", 0, 5.0), bone("Weapon_L_Bone", 0, 6.0)];
+        assert_eq!(super::bone_map(&misnamed, &master), None);
+        // Shield_/Weapon_ listed the other way round: those really are other bones and follow their names.
+        let swapped = [bone("Bip01", 0, 0.0), bone("Bip01_R_Finger01", 0, 1.0), bone("Bip01_L_Finger01", 0, -1.0), bone("Weapon_L_Bone", 0, 6.0), bone("Shield_L_Bone", 0, 5.0)];
+        assert_eq!(super::bone_map(&swapped, &master), Some(vec![0, 1, 2, 4, 3]));
+    }
+
+    #[test]
     fn a_skill_the_effect_table_does_not_know_still_plays_its_cast_and_shot_sounds() {
         use killer_assets::skill_effects::{Phase, steps};
         use l2_dat::skillsoundgrp::{EffectSlot, SkillSound, Sound};
@@ -3601,8 +3703,12 @@ mod tests {
         cache.note_trailer_class(effect.class, trailer);
         cache.note_trailer_class(effect.class, killer_assets::client::TrailerClass::default());
         assert_eq!(light_actor(&cache.trailer_classes, &light, pawn), Actor { location: [100.0, 200.0, 260.0], rotation: [0, 16384, 0] });
+        // bRelativeTrail: Owner.Location + RelativeTrailOffset turned by the owner's yaw; TrailerPrePivot is ignored.
         cache.trailer_classes.insert(effect.class.to_owned(), killer_assets::client::TrailerClass { relative_trail: true, ..trailer });
-        assert_eq!(light_actor(&cache.trailer_classes, &light, pawn).location, [0.0; 3]);
+        assert_eq!(light_actor(&cache.trailer_classes, &light, pawn).location, [100.0, 200.0, 300.0]);
+        cache.trailer_classes.insert(effect.class.to_owned(), killer_assets::client::TrailerClass { relative_trail: true, relative_offset: [10.0, 0.0, 5.0], ..trailer });
+        let ahead = glam::Vec3::from(light_actor(&cache.trailer_classes, &light, pawn).location);
+        assert!((ahead - glam::Vec3::new(100.0, 210.0, 305.0)).length() < 1e-3, "{ahead}");
     }
 
     #[test]
@@ -5965,6 +6071,48 @@ mod tests {
         let shield_origin = (shield.world * shield.palette[0]).transform_point3(Vec3::ZERO);
         assert!((arm_world - shield_origin).length() < 1e-3, "{arm_world} {shield_origin}");
         assert_eq!(shield.palette.len(), killer.parts[8].1.bones.len());
+    }
+
+    /// The demo NPCs posed by the real frame pipeline (`instances`), measured in world space over 3 s of frames.
+    /// A part much larger than its collision cylinder is a stretched model (or the giant fallback rabbit of an
+    /// unknown NPC id, which the demo spawns on purpose as id 999999).
+    #[test]
+    #[ignore]
+    fn demo_npcs_keep_their_size_through_the_frame_pipeline() {
+        let Some(root) = std::env::var_os("KILLER_CLIENT_DIR").map(PathBuf::from) else { return };
+        let mut client = Client::open(&root).unwrap();
+        let tables = client.tables().unwrap();
+        let mut cache = CharacterCache::default();
+        let mut world = demo_world(Vec3::ZERO, 0, 0);
+        world.me = None;
+        instances(&mut world, &mut cache, &tables, &frame(0.0), |_| 0, |_| Sample::default(), |_, _| true);
+        let mut shared = Shared::default();
+        let mut next_id = 0usize;
+        load_into(&mut client, &mut shared, &mut cache, &tables, &mut next_id);
+        let meshes: HashMap<CharacterId, Arc<CharacterMesh>> = world.entities.values()
+            .filter_map(|e| appearance_key(&e.kind).and_then(|k| cache.get(k)))
+            .flat_map(|c| c.parts.iter().cloned())
+            .collect();
+        for step in 0..60 {
+            let shown = instances(&mut world, &mut cache, &tables, &frame(0.05), |_| 0, |_| Sample::default(), |_, _| true);
+            for instance in &shown {
+                let Some(mesh) = meshes.get(&instance.mesh) else { continue };
+                let (mut low, mut high) = (Vec3::splat(f32::MAX), Vec3::splat(f32::MIN));
+                for v in &mesh.vertices {
+                    let p: Vec3 = v.bones.iter().zip(v.weights).filter(|(_, w)| *w > 0.0)
+                        .map(|(b, w)| (instance.world * instance.palette.get(*b as usize).copied().unwrap_or(Mat4::IDENTITY)).transform_point3(Vec3::from(v.position)) * w)
+                        .sum();
+                    low = low.min(p);
+                    high = high.max(p);
+                }
+                let size = high - low;
+                let entity = &world.entities[&instance.actor_id];
+                let fallback = matches!(entity.kind, EntityKind::Npc { npc_id, .. } if tables.npcgrp.get(npc_id as u32).is_none());
+                if size.max_element() > 6.0 * instance.collision_height.max(10.0) && !fallback {
+                    panic!("passo {step} ator {} {:?} malha {:?}: tamanho {size:.1}", instance.actor_id, entity.kind, mesh.lod.as_ref().map(|l| &l.source.mesh));
+                }
+            }
+        }
     }
 
     #[test]
